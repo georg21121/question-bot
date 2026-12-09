@@ -5,6 +5,9 @@ on:
   schedule:
     - cron: '0 */5 * * *'
 
+permissions:
+  contents: write
+
 concurrency:
   group: telegram-bot-runner
   cancel-in-progress: true
@@ -25,5 +28,17 @@ jobs:
       - name: Run Bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAX_RUNTIME_SECONDS: "17400"
         run: |
           python3 bot.py
+
+      - name: Save Bot Memory (SQLite DB)
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -f questions_memory.db ]; then
+            git add questions_memory.db
+            git diff --staged --quiet || (git commit -m "chore: save bot memory" && git pull --rebase && git push)
+          fi
