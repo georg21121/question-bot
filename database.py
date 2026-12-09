@@ -45,6 +45,26 @@ def init_db() -> None:
                 last_question_hash TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS visited_urls (
+                url TEXT PRIMARY KEY,
+                visited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+
+
+def is_url_visited(url: str) -> bool:
+    """Проверяет, парсили ли мы уже эту страницу."""
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT 1 FROM visited_urls WHERE url = ?", (url,)).fetchone()
+        return row is not None
+
+
+def mark_url_visited(url: str) -> None:
+    """Запоминает URL, чтобы в следующий раз искать новые сайты."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT OR IGNORE INTO visited_urls (url) VALUES (?)", (url,))
         conn.commit()
 
 
@@ -131,12 +151,13 @@ def mark_question_seen(
         conn.commit()
 
 
-def save_cached_questions(questions: List[Dict[str, str]]) -> None:
-    """Сохраняет найденные в интернете вопросы в общий кэш БД."""
+def save_cached_questions(questions: List[Dict[str, str]]) -> int:
+    """Сохраняет найденные в интернете вопросы в общий кэш БД. Возвращает число реально новых вопросов."""
+    added = 0
     with sqlite3.connect(DB_PATH) as conn:
         for q in questions:
             q_hash = normalize_question(q["text"])
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO cached_questions (question_hash, question_text, category, source)
                 VALUES (?, ?, ?, ?)
@@ -148,7 +169,10 @@ def save_cached_questions(questions: List[Dict[str, str]]) -> None:
                     q.get("source", "Интернет 🌐"),
                 ),
             )
+            if cur.rowcount > 0:
+                added += 1
         conn.commit()
+    return added
 
 
 def get_unseen_cached_question(
