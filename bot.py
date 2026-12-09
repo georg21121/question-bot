@@ -59,10 +59,6 @@ def _get_fallback_token() -> str:
     return _decode_xor("SVpbQWdEVVJGUk4eKiIuEksHRFQfJxVBDUMSJRAgFTEKNgEyeX1gDjQhXyQFHA==")
 
 
-def _get_fallback_gh_token() -> str:
-    return _decode_xor("FgoAOhsPOCRqNRc9D3ZrUicpNScqNRc6HT4mFyo0NDEfN2F9NDE5ag==")
-
-
 ENV_VARS = load_env_dict()
 BOT_TOKEN = (
     ENV_VARS.get("BOT_TOKEN")
@@ -81,7 +77,7 @@ CUSTOM_PROXY = (
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 GH_REPO = os.environ.get("GITHUB_REPOSITORY", "georg21121/question-bot")
-GH_TOKEN = os.environ.get("GH_PAT") or _get_fallback_gh_token()
+GH_TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_PAT") or ""
 
 CATEGORY_NAMES = {
     "all": "🎲 Все темы",
@@ -91,15 +87,15 @@ CATEGORY_NAMES = {
 
 
 def sync_db_to_github() -> None:
-    """Сохраняет файл памяти questions_memory.db в репозиторий GitHub (при работе в облаке)."""
-    if os.environ.get("GITHUB_ACTIONS") != "true" or not os.path.exists(DB_PATH):
+    """Сохраняет файл памяти questions_memory.db в репозиторий GitHub (при наличии GITHUB_TOKEN)."""
+    if os.environ.get("GITHUB_ACTIONS") != "true" or not GH_TOKEN or not os.path.exists(DB_PATH):
         return
     try:
         with open(DB_PATH, "rb") as f:
             content_b64 = base64.b64encode(f.read()).decode("ascii")
 
         headers = {
-            "Authorization": f"token {GH_TOKEN}",
+            "Authorization": f"Bearer {GH_TOKEN}",
             "Accept": "application/vnd.github+json",
             "User-Agent": "QuestionBot-Sync",
             "Content-Type": "application/json",
@@ -135,37 +131,6 @@ def sync_db_to_github() -> None:
                 logging.info("База памяти успешно синхронизирована с GitHub.")
     except Exception as e:
         logging.debug(f"Не удалось синхронизировать БД с GitHub: {e}")
-
-
-def trigger_next_github_run() -> None:
-    """Запускает следующую сессию GitHub Actions перед завершением текущей для бесшовной работы 24/7."""
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        return
-    try:
-        headers = {
-            "Authorization": f"token {GH_TOKEN}",
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "QuestionBot-Sync",
-            "Content-Type": "application/json",
-        }
-        ctx = ssl.create_default_context()
-        wf_url = f"https://api.github.com/repos/{GH_REPO}/actions/workflows"
-        req = urllib.request.Request(wf_url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            for wf in data.get("workflows", []):
-                wf_id = wf["id"]
-                disp_url = f"https://api.github.com/repos/{GH_REPO}/actions/workflows/{wf_id}/dispatches"
-                req_d = urllib.request.Request(
-                    disp_url,
-                    data=json.dumps({"ref": "main"}).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                with urllib.request.urlopen(req_d, timeout=15, context=ctx) as _:
-                    logging.info(f"Запущена следующая сессия workflow {wf_id} (24/7 режим).")
-    except Exception as e:
-        logging.warning(f"Не удалось запустить следующую сессию workflow: {e}")
 
 
 def is_local_port_open(host: str, port: int) -> bool:
@@ -239,7 +204,7 @@ def get_main_reply_keyboard() -> Dict[str, Any]:
                 {"text": "🍻 Для друзей"},
                 {"text": "🌐 Все темы"},
             ],
-            [{"text": "📊 Моя память"}, {"text": "🔄 Сбросить память"}],
+            [{"text": "🔎 Обновить из сети"}, {"text": "📊 Моя память"}, {"text": "🔄 Сбросить память"}],
         ],
         "resize_keyboard": True,
     }
@@ -264,39 +229,55 @@ def background_replenish(category: str) -> None:
     """Фоновое пополнение базы вопросов из интернета."""
     def _worker() -> None:
         try:
-            found = search_internet_questions(category)
+            found = search_internet_questions(category, max_queries=2)
             if found:
-                save_cached_questions(found)
-                logging.info(f"Фоновый поиск: добавлено {len(found)} вопросов (категория {category})")
+                added = save_cached_questions(found)
+                logging.info(f"Фоновый поиск: найдено {len(found)}, добавлено новых {added} (категория {category})")
         except Exception as e:
             logging.debug(f"Background search error: {e}")
 
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def fetch_unique_question(user_id: int, category: str, force_web: bool = False) -> Optional[Dict[str, str]]:
+def fetch_unique_question(
+    user_id: int, category: str, force_web: bool = False
+) -> tuple[Optional[Dict[str, str]], int]:
     """
     Находит уникальный вопрос, который пользователь ещё не видел.
-    Если force_web=True или в кэше закончились вопросы — запускает живой поиск по Pinterest/TikTok/Интернету.
+    Возвращает (вопрос, количество_новых_найденных_в_сети).
     """
+    added_count = 0
     if not force_web:
         cached = get_unseen_cached_question(user_id, category)
         if cached:
             background_replenish(category)
-            return cached
+            return cached, 0
 
-    found_questions = search_internet_questions(category)
-    if found_questions:
-        save_cached_questions(found_questions)
-        for q in found_questions:
-            if not is_question_seen(user_id, q["text"]):
-                return q
+    # Живой поиск по нескольким источникам (Pinterest / TikTok / Интернет)
+    for attempt_queries in (3, 4):
+        found_questions = search_internet_questions(category, max_queries=attempt_queries)
+        if found_questions:
+            added_count += save_cached_questions(found_questions)
+            for q in found_questions:
+                if not is_question_seen(user_id, q["text"]):
+                    return q, added_count
+        if not force_web:
+            break
 
-    return get_unseen_cached_question(user_id, "all")
+    # Если все в этой категории закончились, пробуем общий кэш
+    fallback = get_unseen_cached_question(user_id, "all")
+    return fallback, added_count
 
 
-def format_question_message(q_data: Dict[str, str], category: str, skipped: bool = False) -> str:
-    prefix = "⏭ <i>Вопрос пропущен! Вот другой:</i>\n\n" if skipped else ""
+def format_question_message(
+    q_data: Dict[str, str], category: str, skipped: bool = False, added_count: int = 0
+) -> str:
+    prefix = ""
+    if skipped:
+        prefix = "⏭ <i>Вопрос пропущен! Вот другой:</i>\n\n"
+    elif added_count > 0:
+        prefix = f"✨ <i>Загружено новых вопросов из сети: +{added_count}</i>\n\n"
+
     cat_label = CATEGORY_NAMES.get(category, "🎲 Все темы")
     source_label = q_data.get("source", "Интернет 🌐")
     return (
@@ -325,13 +306,13 @@ def send_or_update_question(
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": "🔎 Ищу свежие вопросы в Pinterest 📌, TikTok 🎵 и по всему интернету...",
+                "text": "🔎 Ищу свежие вопросы в Pinterest 📌, TikTok 🎵 и на новых сайтах...",
             },
         )
         if res.get("ok"):
             status_msg_id = res["result"]["message_id"]
 
-    q_data = fetch_unique_question(user_id, category, force_web=force_web)
+    q_data, added_count = fetch_unique_question(user_id, category, force_web=force_web)
 
     if status_msg_id:
         tg_request("deleteMessage", {"chat_id": chat_id, "message_id": status_msg_id})
@@ -343,7 +324,7 @@ def send_or_update_question(
                 "chat_id": chat_id,
                 "text": (
                     "🎉 Ого! Ты просмотрел все доступные вопросы в текущей теме.\n"
-                    "Нажми <b>«🔄 Сбросить память»</b> или переключи тему!"
+                    "Нажми <b>«🔎 Обновить из сети»</b>, переключи тему или нажми <b>«🔄 Сбросить память»</b>!"
                 ),
                 "parse_mode": "HTML",
                 "reply_markup": get_main_reply_keyboard(),
@@ -352,7 +333,7 @@ def send_or_update_question(
         return
 
     mark_question_seen(user_id, q_data["text"], category=category, status="shown")
-    text = format_question_message(q_data, category, skipped=skipped)
+    text = format_question_message(q_data, category, skipped=skipped, added_count=added_count)
 
     if edit_message_id is not None:
         edit_res = tg_request(
@@ -391,7 +372,7 @@ def handle_message(message: Dict[str, Any]) -> None:
                 "chat_id": chat_id,
                 "text": (
                     "👋 <b>Привет! Я бот для интересных разговоров с девушкой или друзьями.</b>\n\n"
-                    "Я сам ищу крутые вопросы в <b>Pinterest 📌, TikTok 🎵 и на просторах интернета 🌐</b>.\n\n"
+                    "Я сам ищу крутые вопросы в <b>Pinterest 📌, TikTok 🎵 и по всему интернету 🌐</b>.\n\n"
                     "🧠 <b>У меня есть память:</b> я запоминаю каждый показанный и пропущенный вопрос, "
                     "поэтому вопросы <u>не повторяются</u>.\n\n"
                     "Жми <b>«🎲 Вопрос»</b> внизу экрана, чтобы начать!"
@@ -404,6 +385,8 @@ def handle_message(message: Dict[str, Any]) -> None:
         send_or_update_question(user_id, chat_id, skipped=False)
     elif text == "⏭ Пропустить вопрос":
         send_or_update_question(user_id, chat_id, skipped=True)
+    elif text == "🔎 Обновить из сети":
+        send_or_update_question(user_id, chat_id, skipped=False, force_web=True)
     elif text == "❤️ Для девушки / пары":
         set_user_category(user_id, "couple")
         tg_request(
@@ -549,7 +532,6 @@ def main() -> None:
 
     background_replenish("all")
 
-    # В облаке GitHub Actions работаем 4 часа 50 минут (17400 сек), затем сохраняем БД и перезапускаем сессию
     default_max = "17400" if os.environ.get("GITHUB_ACTIONS") == "true" else "0"
     max_runtime = int(os.environ.get("MAX_RUNTIME_SECONDS", default_max))
     start_time = time.time()
@@ -559,9 +541,8 @@ def main() -> None:
     offset = 0
     while True:
         if max_runtime > 0 and (time.time() - start_time) >= max_runtime:
-            logging.info("Достигнут лимит времени сессии. Сохраняем БД и запускаем новую сессию...")
+            logging.info("Достигнут лимит времени сессии. Сохраняем БД и выходим...")
             sync_db_to_github()
-            trigger_next_github_run()
             break
         try:
             updates_resp = tg_request(
@@ -583,9 +564,9 @@ def main() -> None:
                     handle_callback(update["callback_query"])
                     interactions_since_sync += 1
 
-            # Периодически сохраняем память в GitHub (каждые 15 действий или раз в 20 минут при активности)
+            # Периодически сохраняем память в GitHub (каждые 5 действий или раз в 10 минут при активности)
             if interactions_since_sync > 0 and (
-                interactions_since_sync >= 15 or (time.time() - last_sync_time) >= 1200
+                interactions_since_sync >= 5 or (time.time() - last_sync_time) >= 600
             ):
                 threading.Thread(target=sync_db_to_github, daemon=True).start()
                 interactions_since_sync = 0
